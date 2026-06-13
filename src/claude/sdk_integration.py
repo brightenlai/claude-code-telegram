@@ -365,8 +365,12 @@ class ClaudeSDKManager:
             # Collect messages via ClaudeSDKClient
             messages: List[Message] = []
             interrupted = False
+            # Captured from partial StreamEvents, which we no longer retain in
+            # `messages` (see streaming loop) — used only as a session_id fallback.
+            stream_session_id: Optional[str] = None
 
             async def _run_client() -> None:
+                nonlocal stream_session_id
                 client = ClaudeSDKClient(options)
                 try:
                     await client.connect()
@@ -412,9 +416,8 @@ class ClaudeSDKManager:
                             )
                             continue
 
-                        messages.append(message)
-
                         if isinstance(message, ResultMessage):
+                            messages.append(message)
                             break
 
                         # Handle streaming callback
@@ -429,6 +432,20 @@ class ClaudeSDKManager:
                                     error=str(callback_error),
                                     error_type=type(callback_error).__name__,
                                 )
+
+                        # Partial StreamEvents are only needed for the live
+                        # callback above and as a session_id fallback. Retaining
+                        # every token delta balloons memory on long runs (root
+                        # cause of OOM kills), so capture the session_id once and
+                        # drop the event instead of accumulating it in `messages`.
+                        if isinstance(message, StreamEvent):
+                            if stream_session_id is None:
+                                sid = getattr(message, "session_id", None)
+                                if sid:
+                                    stream_session_id = sid
+                            continue
+
+                        messages.append(message)
                 finally:
                     await client.disconnect()
 
@@ -442,6 +459,7 @@ class ClaudeSDKManager:
                 # _run_client() closes over `messages` by reference (late-binding
                 # closure), so clearing it here is seen by every new call.
                 messages.clear()
+                stream_session_id = None
 
                 if attempt > 0:
                     delay = min(
@@ -547,10 +565,19 @@ class ClaudeSDKManager:
                     if msg_session_id and not isinstance(message, ResultMessage):
                         claude_session_id = msg_session_id
                         logger.info(
-                            "Got session ID from stream event (fallback)",
+                            "Got session ID from message (fallback)",
                             session_id=claude_session_id,
                         )
                         break
+
+            # StreamEvents are no longer retained in `messages`, so fall back to
+            # the session_id captured from them during streaming.
+            if not claude_session_id and stream_session_id:
+                claude_session_id = stream_session_id
+                logger.info(
+                    "Got session ID from stream event (fallback)",
+                    session_id=stream_session_id,
+                )
 
             # Calculate duration
             duration_ms = int((asyncio.get_event_loop().time() - start_time) * 1000)
